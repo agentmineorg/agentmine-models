@@ -887,7 +887,7 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
         <a class="eco-link" href="https://agentmine.org">⛏️ AgentMine</a>
         <a class="eco-link" href="https://shorts.agentmine.org">🎬 Shorts</a>
         <a class="eco-link active" href="/">📡 Models</a>
-        <a class="eco-link" href="https://github.com/agentmineorg/agentmine-browser-bridge" target="_blank" rel="noopener">🔌 Bridge</a>
+        <a class="eco-link" href="https://bridge.agentmine.org">🔌 Bridge</a>
         <a class="eco-link" href="/api/compare" target="_blank" rel="noopener">$/s API</a>
         <a class="eco-link" href="/llms.txt" target="_blank" rel="noopener">llms.txt</a>
         <button type="button" class="eco-link" id="lang-toggle-btn" title="Switch ES / EN">🌐 ${initialLang.toUpperCase()}</button>

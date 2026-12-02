@@ -32,7 +32,7 @@ test('Bilingual homepage (?lang=en and default es), JSON-LD, robots.txt, sitemap
   assert.match(enHtml, /application\/ld\+json/);
   assert.match(enHtml, /hreflang="en"/);
   assert.match(enHtml, /compare-grid/);
-  assert.match(enHtml, /agentmine-browser-bridge/);
+  assert.match(enHtml, /bridge\.agentmine\.org/);
 
   const robotsRes = await worker.fetch(new Request('https://models.agentmine.org/robots.txt'), {});
   assert.equal(robotsRes.status, 200);
