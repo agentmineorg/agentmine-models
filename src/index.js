@@ -837,6 +837,17 @@ export default {
       });
     }
 
+    if (pathname === '/favicon.ico' && request.method === 'GET') {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#25f4ee"/><stop offset="1" stop-color="#fe2c55"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#g)"/><text x="16" y="22" text-anchor="middle" font-family="sans-serif" font-weight="900" font-size="18" fill="#070910">M</text></svg>`;
+      return new Response(svg, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=86400',
+        },
+      });
+    }
+
     if ((pathname === '/' || pathname === '/index.html') && request.method === 'GET') {
       const [catalog, history, config] = await Promise.all([
         loadLiveCatalog(env),

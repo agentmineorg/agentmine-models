@@ -89,6 +89,11 @@ test('Graceful setup state when ADMIN_SECRET is not configured', async () => {
   assert.equal(adminPage.status, 200);
   const html = await adminPage.text();
   assert.match(html, /ADMIN_SECRET no está configurado/);
+  assert.match(html, /rel="icon"/);
+
+  const favRes = await worker.fetch(new Request('https://models.agentmine.org/favicon.ico'), env);
+  assert.equal(favRes.status, 200);
+  assert.match(favRes.headers.get('Content-Type') || '', /image\/svg\+xml/);
 
   const sessRes = await worker.fetch(new Request('https://models.agentmine.org/api/admin/session'), env);
   assert.equal(sessRes.status, 200);
