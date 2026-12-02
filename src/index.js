@@ -92,10 +92,110 @@ function requireAdminAuthResponse(auth) {
   return null;
 }
 
+function buildCompareSummary(catalog, { category = '', audio = '', maxPrice = null, limit = 8 } = {}) {
+  const models = Array.isArray(catalog.models) ? catalog.models : [];
+  const cap = Math.min(Math.max(1, Number(limit) || 8), 30);
+
+  const toEntry = (m) => {
+    const elo = getBestElo(m);
+    const price = typeof m.price_per_sec_usd === 'number' && Number.isFinite(m.price_per_sec_usd)
+      ? m.price_per_sec_usd
+      : null;
+    const valueScore = elo !== null && price !== null && price > 0
+      ? Math.round((elo / (price * 100)) * 10) / 10
+      : null;
+    return {
+      id: m.id,
+      family: m.family || null,
+      name: m.name,
+      provider: m.provider,
+      category: m.category,
+      price_per_sec_usd: price,
+      price_label: m.price_label,
+      cost_10s_usd: price !== null ? Math.round(price * 10 * 10000) / 10000 : null,
+      audio_mode: m.audio_mode,
+      realtime: Boolean(m.realtime),
+      max_duration_sec: m.max_duration_sec || null,
+      resolutions: m.resolutions || [],
+      elo,
+      value_score: valueScore,
+      endpoint_ids: m.endpoint_ids || [],
+      url: m.url,
+      outbound_url: m.affiliate_url || m.url,
+      updated_at: m.updated_at || catalog.updated_at,
+    };
+  };
+
+  const filtered = models.filter((m) => {
+    if (category && m.category !== category) return false;
+    if (audio && m.audio_mode !== audio) return false;
+    if (maxPrice !== null && (typeof m.price_per_sec_usd !== 'number' || m.price_per_sec_usd > maxPrice)) {
+      return false;
+    }
+    return true;
+  });
+
+  const priced = (list) =>
+    list
+      .filter((m) => typeof m.price_per_sec_usd === 'number' && Number.isFinite(m.price_per_sec_usd))
+      .sort((a, b) => a.price_per_sec_usd - b.price_per_sec_usd);
+
+  const cheapestVideo = priced(models.filter((m) => m.category === 'video')).slice(0, cap).map(toEntry);
+  const cheapestNativeAudio = priced(models.filter((m) => m.category === 'video' && m.audio_mode === 'native'))
+    .slice(0, cap)
+    .map(toEntry);
+  const bestElo = models
+    .filter((m) => getBestElo(m) !== null)
+    .sort((a, b) => (getBestElo(b) ?? 0) - (getBestElo(a) ?? 0))
+    .slice(0, cap)
+    .map(toEntry);
+  const bestEloPerDollar = models
+    .map(toEntry)
+    .filter((e) => e.value_score !== null)
+    .sort((a, b) => (b.value_score ?? 0) - (a.value_score ?? 0))
+    .slice(0, cap);
+  const fastestRealtime = priced(models.filter((m) => m.realtime || m.category === 'realtime'))
+    .slice(0, cap)
+    .map(toEntry);
+  const bestAvatar = priced(models.filter((m) => m.category === 'avatar')).slice(0, cap).map(toEntry);
+  const bestVoice = priced(models.filter((m) => m.category === 'voice')).slice(0, cap).map(toEntry);
+
+  const routingFeed = priced(filtered).map(toEntry);
+
+  return {
+    updated_at: catalog.updated_at,
+    last_sync_at: catalog.last_sync_at,
+    last_sync_engine: catalog.last_sync_engine,
+    total_catalog_models: models.length,
+    filters: {
+      category: category || null,
+      audio: audio || null,
+      max_price_per_sec_usd: maxPrice,
+    },
+    picks: {
+      cheapest_video: cheapestVideo[0] || null,
+      cheapest_native_audio: cheapestNativeAudio[0] || null,
+      top_elo: bestElo[0] || null,
+      best_elo_per_dollar: bestEloPerDollar[0] || null,
+      cheapest_realtime: fastestRealtime[0] || null,
+    },
+    leaderboards: {
+      cheapest_video: cheapestVideo,
+      cheapest_native_audio: cheapestNativeAudio,
+      top_elo: bestElo,
+      best_elo_per_dollar: bestEloPerDollar,
+      realtime: fastestRealtime,
+      avatar: bestAvatar,
+      voice: bestVoice,
+    },
+    routing_feed: routingFeed,
+  };
+}
+
 function buildLlmsTxt(baseUrl, catalog) {
   const lines = [
-    '# AgentMine Models — Self-Updating AI Inference Provider Directory',
-    '> Live directory of AI video, voice/TTS, avatar, real-time world model, model variants, benchmarks, and aggregator inference APIs.',
+    '# AgentMine Models — Self-Updating AI Inference Provider Directory (EN / ES)',
+    '> Live directory of AI video, voice/TTS, avatar, real-time world model, model variants, $/second pricing, benchmarks, and aggregator inference APIs.',
     '> Automatically refreshed daily via integrated AI (Gemini Search Grounding + Cloudflare Workers AI).',
     '> Part of the AgentMine ecosystem (https://agentmine.org).',
     '',
@@ -104,8 +204,9 @@ function buildLlmsTxt(baseUrl, catalog) {
     `Total entries: ${catalog.models.length}`,
     '',
     '## Endpoints',
-    `- Interactive directory & AI Advisor: ${baseUrl}/`,
+    `- Interactive directory (ES / EN): ${baseUrl}/ | ${baseUrl}/?lang=en`,
     `- Full JSON catalog: ${baseUrl}/api/models`,
+    `- Live $/second & Elo comparison + agent routing feed: ${baseUrl}/api/compare`,
     `- Filter by category: ${baseUrl}/api/models?category=video|avatar|voice|realtime|aggregator`,
     `- Filter by model family/variants: ${baseUrl}/api/models?family=minimax-h3`,
     `- Filter by audio support: ${baseUrl}/api/models?audio=native|audio_driven|voice_only|partial|silent`,
@@ -115,6 +216,11 @@ function buildLlmsTxt(baseUrl, catalog) {
     `- Live AI Advisor (POST JSON { "question": "..." }): ${baseUrl}/api/ask`,
     `- Live AI Chat + URL Reader (POST JSON { "message": "Revisa https://..." }): ${baseUrl}/api/chat`,
     `- Agent skill doc: ${baseUrl}/SKILL.md`,
+    '',
+    '## AgentMine Ecosystem',
+    '- Core PoUW protocol: https://agentmine.org',
+    '- Flagship video production studio: https://shorts.agentmine.org',
+    '- Authenticated Web-to-MCP Bridge (open-source): https://github.com/agentmineorg/agentmine-browser-bridge',
     '',
     '## Indexed Models, Variants & Benchmarks',
   ];
@@ -158,6 +264,11 @@ curl "${baseUrl}/api/models?category=video&audio=native&sort=elo_desc"
 - \`sort\`: \`price_asc\` | \`elo_desc\` | \`dur_desc\` | \`name_asc\`
 - \`q\`: free-text keyword search
 
+## Live $/Second & Value Comparison (Agent Routing Feed)
+\`\`\`bash
+curl "${baseUrl}/api/compare?category=video&audio=native&max_price=0.10"
+\`\`\`
+
 ## Ask Integrated AI Advisor
 \`\`\`bash
 curl -X POST "${baseUrl}/api/ask" \\
@@ -173,6 +284,7 @@ curl "${baseUrl}/api/changelog"
 ## Ecosystem
 - Core platform: https://agentmine.org
 - Flagship video app: https://shorts.agentmine.org
+- Authenticated Web-to-MCP Bridge: https://github.com/agentmineorg/agentmine-browser-bridge
 `;
 }
 
@@ -308,6 +420,22 @@ export default {
         model: found,
         related_variants: relatedVariants,
       });
+    }
+
+    if (pathname === '/api/compare' && request.method === 'GET') {
+      const catalog = await loadLiveCatalog(env);
+      const category = (url.searchParams.get('category') || '').trim().toLowerCase();
+      const audio = (url.searchParams.get('audio') || '').trim().toLowerCase();
+      const maxPriceRaw = url.searchParams.get('max_price');
+      const maxPrice = maxPriceRaw !== null && maxPriceRaw !== '' && Number.isFinite(Number(maxPriceRaw))
+        ? Number(maxPriceRaw)
+        : null;
+      const limit = Number(url.searchParams.get('limit') || 8);
+      return json(
+        buildCompareSummary(catalog, { category, audio, maxPrice, limit }),
+        200,
+        120
+      );
     }
 
     if (pathname === '/api/changelog' && request.method === 'GET') {
@@ -848,6 +976,43 @@ export default {
       });
     }
 
+    if (pathname === '/robots.txt' && request.method === 'GET') {
+      const txt = [
+        'User-agent: *',
+        'Allow: /',
+        'Disallow: /admin',
+        'Disallow: /api/admin/',
+        `Sitemap: ${baseUrl}/sitemap.xml`,
+      ].join('\n') + '\n';
+      return new Response(txt, {
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+        },
+      });
+    }
+
+    if (pathname === '/sitemap.xml' && request.method === 'GET') {
+      const catalog = await loadLiveCatalog(env);
+      const lastmod = catalog.updated_at || new Date().toISOString().slice(0, 10);
+      const urls = [
+        `${baseUrl}/`,
+        `${baseUrl}/?lang=en`,
+        `${baseUrl}/llms.txt`,
+        `${baseUrl}/SKILL.md`,
+        `${baseUrl}/api/compare`,
+      ];
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls
+        .map((u) => `  <url><loc>${u}</loc><lastmod>${lastmod}</lastmod><changefreq>daily</changefreq></url>`)
+        .join('\n')}\n</urlset>\n`;
+      return new Response(xml, {
+        headers: {
+          'Content-Type': 'application/xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+        },
+      });
+    }
+
     if ((pathname === '/' || pathname === '/index.html') && request.method === 'GET') {
       const [catalog, history, config] = await Promise.all([
         loadLiveCatalog(env),
@@ -857,6 +1022,8 @@ export default {
       const aiEngines = [];
       if (env?.AI) aiEngines.push('Cloudflare Workers AI');
       if (config.active_provider === 'gemini') aiEngines.push('Gemini Search Grounding (Admin/Cron)');
+      const langParam = (url.searchParams.get('lang') || '').trim().toLowerCase();
+      const initialLang = langParam === 'en' ? 'en' : 'es';
 
       return new Response(
         renderHomeHtml({
@@ -866,6 +1033,8 @@ export default {
             cronSchedule: CRON_SCHEDULE,
             aiEngines,
             adminSyncEnabled: Boolean(env?.ADMIN_SECRET),
+            baseUrl,
+            initialLang,
           },
         }),
         {

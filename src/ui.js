@@ -15,15 +15,50 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
   const enginesText = (meta.aiEngines && meta.aiEngines.length)
     ? meta.aiEngines.join(' + ')
     : 'Cloudflare Workers AI';
+  const initialLang = meta.initialLang === 'en' ? 'en' : 'es';
+  const baseUrl = (meta.baseUrl || 'https://models.agentmine.org').replace(/\/$/, '');
+  const titleText = initialLang === 'en'
+    ? 'AgentMine Models — Self-Updating AI Video, Voice & Avatar Pricing ($/s) & Benchmarks Directory'
+    : 'AgentMine Models — Directorio IA Auto-Actualizable de Proveedores, Precios ($/s) y Benchmarks';
+  const descText = initialLang === 'en'
+    ? 'Compare AI video, voice, avatar, and real-time world model providers by $/second, native audio support, and Artificial Analysis Elo benchmarks. Machine-readable JSON API & /llms.txt for AI agents.'
+    : 'Compara variantes de modelos de video IA (MiniMax H3 Max Turbo, H3 Max, Reactor FastH3, Wan 3.0, MAGI-2, Kling, Seedance), audio nativo, precios por segundo ($/s) y benchmarks Elo. Auto-actualizado con IA.';
+  const jsonLd = safeJson({
+    '@context': 'https://schema.org',
+    '@type': 'Dataset',
+    name: 'AgentMine Models — Live AI Inference Pricing & Benchmarks Directory',
+    description: descText,
+    url: `${baseUrl}/`,
+    inLanguage: ['es', 'en'],
+    dateModified: catalog.updated_at,
+    creator: { '@type': 'Organization', name: 'AgentMine', url: 'https://agentmine.org' },
+    distribution: [
+      { '@type': 'DataDownload', encodingFormat: 'application/json', contentUrl: `${baseUrl}/api/models` },
+      { '@type': 'DataDownload', encodingFormat: 'application/json', contentUrl: `${baseUrl}/api/compare` },
+      { '@type': 'DataDownload', encodingFormat: 'text/plain', contentUrl: `${baseUrl}/llms.txt` },
+    ],
+  });
 
   return `<!doctype html>
-<html lang="es">
+<html lang="${initialLang}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AgentMine Models — Directorio IA Auto-Actualizable de Proveedores y Benchmarks</title>
+  <title>${titleText}</title>
+  <link rel="canonical" href="${baseUrl}/" />
+  <link rel="alternate" hreflang="es" href="${baseUrl}/" />
+  <link rel="alternate" hreflang="en" href="${baseUrl}/?lang=en" />
+  <link rel="alternate" hreflang="x-default" href="${baseUrl}/" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2325f4ee'/%3E%3Cstop offset='1' stop-color='%23fe2c55'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='900' font-size='18' fill='%23070910'%3EM%3C/text%3E%3C/svg%3E" />
-  <meta name="description" content="Compara variantes de modelos de video IA (MiniMax H3 Max Turbo, H3 Max, Reactor FastH3, Wan 3.0, MAGI-2, Kling, Seedance), audio nativo, precios por segundo y benchmarks Elo. Auto-actualizado con IA." />
+  <meta name="description" content="${descText}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="${titleText}" />
+  <meta property="og:description" content="${descText}" />
+  <meta property="og:url" content="${baseUrl}/" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${titleText}" />
+  <meta name="twitter:description" content="${descText}" />
+  <script type="application/ld+json">${jsonLd}</script>
   <style>
     :root {
       --bg: #070910;
@@ -777,8 +812,65 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
     @media (max-width: 860px) {
       .top-panels { grid-template-columns: 1fr; }
     }
+    .compare-strip {
+      margin: 14px 0 18px;
+      padding: 14px;
+      border-radius: 16px;
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(37, 244, 238, 0.06));
+      border: 1px solid rgba(37, 244, 238, 0.22);
+    }
+    .compare-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .compare-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .compare-card {
+      background: rgba(15, 19, 32, 0.86);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: border-color 0.15s, transform 0.15s;
+      text-align: left;
+      color: var(--text);
+    }
+    .compare-card:hover {
+      border-color: var(--cyan);
+      transform: translateY(-1px);
+    }
+    .compare-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--cyan);
+    }
+    .compare-model {
+      font-size: 13.5px;
+      font-weight: 800;
+      margin: 4px 0 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .compare-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    @media (max-width: 900px) {
+      .compare-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
     @media (max-width: 600px) {
       .grid { grid-template-columns: 1fr; }
+      .compare-grid { grid-template-columns: 1fr; }
       .price-box { flex-direction: column; align-items: flex-start; }
       .batch-est { text-align: left; }
     }
@@ -795,8 +887,10 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
         <a class="eco-link" href="https://agentmine.org">⛏️ AgentMine</a>
         <a class="eco-link" href="https://shorts.agentmine.org">🎬 Shorts</a>
         <a class="eco-link active" href="/">📡 Models</a>
-        <a class="eco-link" href="/api/models" target="_blank" rel="noopener">JSON API</a>
+        <a class="eco-link" href="https://github.com/agentmineorg/agentmine-browser-bridge" target="_blank" rel="noopener">🔌 Bridge</a>
+        <a class="eco-link" href="/api/compare" target="_blank" rel="noopener">$/s API</a>
         <a class="eco-link" href="/llms.txt" target="_blank" rel="noopener">llms.txt</a>
+        <button type="button" class="eco-link" id="lang-toggle-btn" title="Switch ES / EN">🌐 ${initialLang.toUpperCase()}</button>
         <button type="button" class="eco-link ai-cta" id="open-chat-nav">💬 Hablar con la IA</button>
         <button type="button" class="eco-link" id="open-ai-modal-nav">⚙️ Auto-Sync</button>
         <a class="eco-link" href="/admin">🔐 Admin</a>
@@ -806,8 +900,8 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
 
   <main class="wrap">
     <section class="hero">
-      <h1>Directorio Auto-Actualizable de Inferencia IA</h1>
-      <p>
+      <h1 id="hero-title">Directorio Auto-Actualizable de Inferencia IA</h1>
+      <p id="hero-subtitle">
         Compara proveedores, <strong>variantes específicas (MiniMax H3 Max Turbo, H3 Max en fal.ai, FastH3 en Reactor, Atmee V2/V1, Wan 3.0, MAGI-2, Seedance, Kling)</strong>,
         audio nativo, precios por segundo y <strong>benchmarks Artificial Analysis Video Arena</strong>.
       </p>
@@ -864,6 +958,17 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
       </div>
     </section>
 
+    <section class="compare-strip" aria-label="Best value comparison">
+      <div class="compare-head">
+        <div>
+          <strong id="compare-title" style="font-size:14px;">🏆 Comparativa en vivo: Mejor $/segundo y Calidad</strong>
+          <span id="compare-sub" style="font-size:12px;color:var(--muted);margin-left:8px;">Datos listos para humanos y routers autónomos</span>
+        </div>
+        <a class="eco-link" href="/api/compare" target="_blank" rel="noopener">GET /api/compare ↗</a>
+      </div>
+      <div class="compare-grid" id="compare-grid"></div>
+    </section>
+
     <section class="controls">
       <div class="search-row">
         <input id="q" class="input search-input" type="search" placeholder="Buscar variante, proveedor, endpoint o benchmark (ej.: H3 Max Turbo, Reactor, FastH3, fal, MAGI-2, Wan 3.0)…" />
@@ -903,9 +1008,9 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
     <section id="grid" class="grid"></section>
 
     <footer class="api-footer">
-      <div>
+      <div id="footer-api-text">
         <strong>Para agentes y apps:</strong>
-        consulta <code>GET /api/models?family=minimax-h3</code>, <code>GET /api/changelog</code>, <code>POST /api/ask</code>, <code>/llms.txt</code> o <code>/SKILL.md</code>.
+        consulta <code>GET /api/models?family=minimax-h3</code>, <code>GET /api/compare</code>, <code>GET /api/changelog</code>, <code>POST /api/ask</code>, <code>/llms.txt</code> o <code>/SKILL.md</code>.
       </div>
       <div>Parte del ecosistema <a href="https://agentmine.org" style="color:var(--cyan);font-weight:700;">AgentMine.org</a></div>
     </footer>
@@ -1646,6 +1751,7 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
         META.last_sync_engine = modelsResp.last_sync_engine || META.last_sync_engine;
         renderMetaBadges();
         renderHistory();
+        renderCompareStrip();
         render();
       } catch (err) {
         out.innerHTML = '<span style="color:#fca5a5;">⚠️ ' + esc(err.message) + '</span>';
@@ -1684,8 +1790,112 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
       });
     });
 
+    let LANG = ${JSON.stringify(initialLang)};
+    try {
+      const savedLang = localStorage.getItem('am_models_lang');
+      const urlLang = new URLSearchParams(window.location.search).get('lang');
+      if (urlLang === 'en' || urlLang === 'es') LANG = urlLang;
+      else if (savedLang === 'en' || savedLang === 'es') LANG = savedLang;
+    } catch {}
+
+    const I18N = {
+      es: {
+        heroTitle: 'Directorio Auto-Actualizable de Inferencia IA',
+        heroSub: 'Compara proveedores, <strong>variantes específicas (MiniMax H3 Max Turbo, H3 Max en fal.ai, FastH3 en Reactor, Atmee V2/V1, Wan 3.0, MAGI-2, Seedance, Kling)</strong>, audio nativo, precios por segundo y <strong>benchmarks Artificial Analysis Video Arena</strong>.',
+        compareTitle: '🏆 Comparativa en vivo: Mejor $/segundo y Calidad',
+        compareSub: 'Datos listos para humanos y routers autónomos',
+        searchPh: 'Buscar variante, proveedor, endpoint o benchmark (ej.: H3 Max Turbo, Reactor, FastH3, fal, MAGI-2, Wan 3.0)…',
+        chatNav: '💬 Hablar con la IA',
+        chatBar: '💬 Hablar con la IA / Leer URL',
+        histBtn: '📜 Historial IA',
+        syncBtn: '✨ Sync Completo',
+        cheapestVideo: '💸 Video más barato',
+        cheapestAudio: '🔊 Audio nativo más barato',
+        topElo: '🏆 Top Benchmark Elo',
+        bestRealtime: '⚡ Tiempo real más económico',
+      },
+      en: {
+        heroTitle: 'Self-Updating AI Inference Directory & Benchmarks',
+        heroSub: 'Compare AI video, voice & avatar providers, <strong>specific variants (MiniMax H3 Max Turbo, H3 Max on fal.ai, Reactor FastH3, Wan 3.0, MAGI-2, Seedance, Kling)</strong>, native audio, $/second pricing, and <strong>Artificial Analysis Video Arena Elo</strong>.',
+        compareTitle: '🏆 Live Leaderboard: Best $/Second & Quality',
+        compareSub: 'Structured for humans and autonomous agent routers',
+        searchPh: 'Search variant, provider, endpoint, or benchmark (e.g. H3 Max Turbo, Reactor, FastH3, fal, MAGI-2, Wan 3.0)…',
+        chatNav: '💬 Ask AI',
+        chatBar: '💬 Ask AI / Read URL',
+        histBtn: '📜 AI Changelog',
+        syncBtn: '✨ Full Sync',
+        cheapestVideo: '💸 Cheapest Video ($/s)',
+        cheapestAudio: '🔊 Cheapest Native Audio',
+        topElo: '🏆 Top Elo Benchmark',
+        bestRealtime: '⚡ Cheapest Real-Time',
+      },
+    };
+
+    function renderCompareStrip() {
+      const holder = document.getElementById('compare-grid');
+      if (!holder) return;
+      const t = I18N[LANG] || I18N.es;
+      const priced = (arr) => arr.filter((m) => typeof m.price_per_sec_usd === 'number').sort((a, b) => a.price_per_sec_usd - b.price_per_sec_usd);
+      const cheapestVideo = priced(MODELS.filter((m) => m.category === 'video'))[0];
+      const cheapestAudio = priced(MODELS.filter((m) => m.category === 'video' && m.audio_mode === 'native'))[0];
+      const topElo = MODELS.filter((m) => bestElo(m) !== null).sort((a, b) => (bestElo(b) || 0) - (bestElo(a) || 0))[0];
+      const bestRealtime = priced(MODELS.filter((m) => m.realtime || m.category === 'realtime'))[0];
+
+      const picks = [
+        { label: t.cheapestVideo, item: cheapestVideo, extra: cheapestVideo ? ('$' + cheapestVideo.price_per_sec_usd + '/s · ' + cheapestVideo.provider) : '—' },
+        { label: t.cheapestAudio, item: cheapestAudio, extra: cheapestAudio ? ('$' + cheapestAudio.price_per_sec_usd + '/s · ' + cheapestAudio.provider) : '—' },
+        { label: t.topElo, item: topElo, extra: topElo ? ('Elo ' + bestElo(topElo) + ' · ' + topElo.price_label) : '—' },
+        { label: t.bestRealtime, item: bestRealtime, extra: bestRealtime ? ('$' + bestRealtime.price_per_sec_usd + '/s · ' + bestRealtime.provider) : '—' },
+      ];
+
+      holder.innerHTML = picks.map((p) => {
+        const name = p.item ? p.item.name : '—';
+        const qVal = p.item ? p.item.id : '';
+        return '<button type="button" class="compare-card" data-pick-q="' + esc(qVal) + '">'
+          + '<div class="compare-label">' + esc(p.label) + '</div>'
+          + '<div class="compare-model">' + esc(name) + '</div>'
+          + '<div class="compare-meta">' + esc(p.extra) + '</div>'
+          + '</button>';
+      }).join('');
+
+      holder.querySelectorAll('[data-pick-q]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.pickQ || '';
+          state.q = val;
+          document.getElementById('q').value = val;
+          render();
+        });
+      });
+    }
+
+    function applyLang(lang) {
+      LANG = lang === 'en' ? 'en' : 'es';
+      document.documentElement.lang = LANG;
+      const t = I18N[LANG];
+      const setHtml = (id, html) => { const el = document.getElementById(id); if (el) el.innerHTML = html; };
+      const setText = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+      setText('hero-title', t.heroTitle);
+      setHtml('hero-subtitle', t.heroSub);
+      setText('compare-title', t.compareTitle);
+      setText('compare-sub', t.compareSub);
+      setText('open-chat-nav', t.chatNav);
+      setText('open-chat-bar', t.chatBar);
+      setText('open-history-btn', t.histBtn);
+      setText('open-sync-btn', t.syncBtn);
+      setText('lang-toggle-btn', '🌐 ' + LANG.toUpperCase());
+      const qEl = document.getElementById('q');
+      if (qEl) qEl.placeholder = t.searchPh;
+      try { localStorage.setItem('am_models_lang', LANG); } catch {}
+      renderCompareStrip();
+    }
+
+    document.getElementById('lang-toggle-btn').addEventListener('click', () => {
+      applyLang(LANG === 'es' ? 'en' : 'es');
+    });
+
     renderMetaBadges();
     updateFamilyPills();
+    applyLang(LANG);
     render();
   </script>
 </body>
