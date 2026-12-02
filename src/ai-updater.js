@@ -1,4 +1,9 @@
 import {
+  AI_PROVIDER_PRESETS,
+  loadAdminConfig,
+  resolveRuntimeApiKey,
+} from './admin-auth.js';
+import {
   applyAiCatalogPatch,
   KV_LOCK_KEY,
   loadLiveCatalog,
@@ -394,24 +399,24 @@ STRICT RULES:
 Limit upsert_models to at most 6 high-impact additions or updates per run so responses stay fast and high-precision.`;
 }
 
-async function runGeminiGroundedSync(env, prompt) {
-  const model = env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+async function callGeminiProvider({ apiKey, model, prompt, useGoogleSearch = false, temperature = 0.15, timeoutMs = 45_000 }) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const body = {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: { temperature },
+  };
+  if (useGoogleSearch) {
+    body.tools = [{ google_search: {} }];
+  }
 
   const resp = await fetch(endpoint, {
     method: 'POST',
     headers: {
-      'x-goog-api-key': env.GEMINI_API_KEY,
+      'x-goog-api-key': apiKey,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      tools: [{ google_search: {} }],
-      generationConfig: {
-        temperature: 0.15,
-      },
-    }),
-    signal: AbortSignal.timeout(45_000),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   const data = await resp.json();
@@ -436,38 +441,175 @@ async function runGeminiGroundedSync(env, prompt) {
     }
   }
 
-  const patch = parseJsonLoose(text);
   return {
-    patch,
-    engine: `gemini:${model}+google_search`,
+    text,
+    engine: `gemini:${model}${useGoogleSearch ? '+google_search' : ''}`,
     sources,
   };
 }
 
-async function runWorkersAiSync(env, prompt, webSources) {
-  if (!env?.AI) {
-    throw new Error('Neither GEMINI_API_KEY nor Cloudflare Workers AI binding (env.AI) is configured');
-  }
-  const model = env.CF_AI_MODEL || DEFAULT_CF_AI_MODEL;
-  const resp = await env.AI.run(model, {
-    messages: [
-      {
-        role: 'system',
-        content: 'You are a strict JSON API curator for an AI video/voice model directory. Output ONLY valid raw JSON with no markdown fences.',
-      },
-      { role: 'user', content: prompt },
-    ],
-    max_tokens: 2800,
-    temperature: 0.15,
+async function callOpenAiCompatibleProvider({ endpoint, apiKey, model, systemPrompt, prompt, temperature = 0.15, maxTokens = 2600, timeoutMs = 40_000, providerLabel = 'openai', extraHeaders = {} }) {
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      ...extraHeaders,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: prompt },
+      ],
+      temperature,
+      max_tokens: maxTokens,
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
-  const payload = extractWorkersAiPayload(resp);
-  const patch = parseJsonLoose(payload);
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(data?.error?.message || `${providerLabel} HTTP ${resp.status}`);
+  }
+  const text = String(data?.choices?.[0]?.message?.content || '').trim();
   return {
-    patch,
-    engine: `workers-ai:${model}+live_feeds`,
-    sources: webSources,
+    text,
+    engine: `${providerLabel}:${model}`,
+    sources: [],
   };
+}
+
+async function callAnthropicProvider({ apiKey, model, systemPrompt, prompt, temperature = 0.15, maxTokens = 2600, timeoutMs = 40_000 }) {
+  const resp = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model,
+      system: systemPrompt,
+      messages: [{ role: 'user', content: prompt }],
+      temperature,
+      max_tokens: maxTokens,
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(data?.error?.message || `Anthropic HTTP ${resp.status}`);
+  }
+  const text = (data?.content || [])
+    .filter((b) => b?.type === 'text')
+    .map((b) => b.text || '')
+    .join('\n')
+    .trim();
+  return {
+    text,
+    engine: `anthropic:${model}`,
+    sources: [],
+  };
+}
+
+async function callWorkersAiProvider(env, { model, systemPrompt, prompt, maxTokens = 2600, temperature = 0.15 }) {
+  if (!env?.AI) {
+    throw new Error('Cloudflare Workers AI binding (env.AI) no está configurado');
+  }
+  const resolvedModel = model || env.CF_AI_MODEL || DEFAULT_CF_AI_MODEL;
+  const resp = await env.AI.run(resolvedModel, {
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: prompt },
+    ],
+    max_tokens: maxTokens,
+    temperature,
+  });
+  const text = String(extractWorkersAiPayload(resp) || '').trim();
+  return {
+    text,
+    engine: `workers-ai:${resolvedModel}`,
+    sources: [],
+  };
+}
+
+async function invokePrivilegedProvider(env, config, { systemPrompt, prompt, useGoogleSearch = false, maxTokens = 2600, temperature = 0.15, timeoutMs = 40_000 }) {
+  const provider = config.active_provider || 'workers-ai';
+  const preset = AI_PROVIDER_PRESETS[provider] || AI_PROVIDER_PRESETS['workers-ai'];
+  const model = config.active_model || preset.default_model;
+
+  if (provider === 'gemini') {
+    const keyInfo = await resolveRuntimeApiKey(env, 'GEMINI_API_KEY');
+    if (!keyInfo.value) throw new Error('GEMINI_API_KEY no configurada');
+    return callGeminiProvider({
+      apiKey: keyInfo.value,
+      model,
+      prompt,
+      useGoogleSearch: Boolean(useGoogleSearch && config.gemini_grounding_enabled),
+      temperature,
+      timeoutMs,
+    });
+  }
+
+  if (provider === 'openai') {
+    const keyInfo = await resolveRuntimeApiKey(env, 'OPENAI_API_KEY');
+    if (!keyInfo.value) throw new Error('OPENAI_API_KEY no configurada');
+    return callOpenAiCompatibleProvider({
+      endpoint: 'https://api.openai.com/v1/chat/completions',
+      apiKey: keyInfo.value,
+      model,
+      systemPrompt,
+      prompt,
+      temperature,
+      maxTokens,
+      timeoutMs,
+      providerLabel: 'openai',
+    });
+  }
+
+  if (provider === 'openrouter') {
+    const keyInfo = await resolveRuntimeApiKey(env, 'OPENROUTER_API_KEY');
+    if (!keyInfo.value) throw new Error('OPENROUTER_API_KEY no configurada');
+    return callOpenAiCompatibleProvider({
+      endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: keyInfo.value,
+      model,
+      systemPrompt,
+      prompt,
+      temperature,
+      maxTokens,
+      timeoutMs,
+      providerLabel: 'openrouter',
+      extraHeaders: {
+        'HTTP-Referer': 'https://models.agentmine.org',
+        'X-Title': 'AgentMine Models',
+      },
+    });
+  }
+
+  if (provider === 'anthropic') {
+    const keyInfo = await resolveRuntimeApiKey(env, 'ANTHROPIC_API_KEY');
+    if (!keyInfo.value) throw new Error('ANTHROPIC_API_KEY no configurada');
+    return callAnthropicProvider({
+      apiKey: keyInfo.value,
+      model,
+      systemPrompt,
+      prompt,
+      temperature,
+      maxTokens,
+      timeoutMs,
+    });
+  }
+
+  return callWorkersAiProvider(env, {
+    model: config.cf_ai_model || model,
+    systemPrompt,
+    prompt,
+    maxTokens,
+    temperature,
+  });
 }
 
 export async function runAiCatalogSync(env, { mode = 'full', focus = '', trigger = 'manual' } = {}) {
@@ -487,23 +629,80 @@ export async function runAiCatalogSync(env, { mode = 'full', focus = '', trigger
   }
 
   try {
-    const live = await loadLiveCatalog(env);
+    const [live, config] = await Promise.all([
+      loadLiveCatalog(env),
+      loadAdminConfig(env),
+    ]);
+    const systemPrompt = 'You are a strict JSON API curator for an AI video/voice model directory. Output ONLY valid raw JSON with no markdown fences.';
+
     let result = null;
     let fallbackNote = null;
 
-    if (env?.GEMINI_API_KEY) {
+    if (config.active_provider === 'gemini') {
+      const keyInfo = await resolveRuntimeApiKey(env, 'GEMINI_API_KEY');
+      if (keyInfo.value) {
+        try {
+          const useSearch = Boolean(config.gemini_grounding_enabled);
+          let webDigestsText = '';
+          let feedSources = [];
+          if (!useSearch) {
+            const feeds = await fetchLiveWebDigests();
+            webDigestsText = feeds.digests.join('\n\n');
+            feedSources = feeds.sources;
+          }
+          const prompt = buildSyncPrompt({
+            models: live.models,
+            mode: safeMode,
+            focus,
+            today,
+            webDigestsText,
+          });
+          const out = await callGeminiProvider({
+            apiKey: keyInfo.value,
+            model: config.active_model || config.gemini_model || DEFAULT_GEMINI_MODEL,
+            prompt,
+            useGoogleSearch: useSearch,
+            temperature: 0.15,
+            timeoutMs: 45_000,
+          });
+          result = {
+            patch: parseJsonLoose(out.text),
+            engine: out.engine,
+            sources: out.sources.length ? out.sources : feedSources,
+          };
+        } catch (err) {
+          fallbackNote = `Gemini fallback: ${String(err?.message || err)}`;
+          console.error(JSON.stringify({ event: 'gemini_sync_failed', error: fallbackNote }));
+        }
+      } else {
+        fallbackNote = 'GEMINI_API_KEY no configurada';
+      }
+    } else if (config.active_provider !== 'workers-ai') {
       try {
+        const { digests, sources } = await fetchLiveWebDigests();
         const prompt = buildSyncPrompt({
           models: live.models,
           mode: safeMode,
           focus,
           today,
-          webDigestsText: '',
+          webDigestsText: digests.join('\n\n'),
         });
-        result = await runGeminiGroundedSync(env, prompt);
+        const out = await invokePrivilegedProvider(env, config, {
+          systemPrompt,
+          prompt,
+          useGoogleSearch: false,
+          maxTokens: 2800,
+          temperature: 0.15,
+          timeoutMs: 45_000,
+        });
+        result = {
+          patch: parseJsonLoose(out.text),
+          engine: `${out.engine}+live_feeds`,
+          sources,
+        };
       } catch (err) {
-        fallbackNote = `Gemini fallback: ${String(err?.message || err)}`;
-        console.error(JSON.stringify({ event: 'gemini_sync_failed', error: fallbackNote }));
+        fallbackNote = `${config.active_provider} fallback: ${String(err?.message || err)}`;
+        console.error(JSON.stringify({ event: 'external_sync_failed', provider: config.active_provider, error: fallbackNote }));
       }
     }
 
@@ -516,10 +715,18 @@ export async function runAiCatalogSync(env, { mode = 'full', focus = '', trigger
         today,
         webDigestsText: digests.join('\n\n'),
       });
-      result = await runWorkersAiSync(env, prompt, sources);
-      if (fallbackNote) {
-        result.engine += ' (fallback)';
-      }
+      const out = await callWorkersAiProvider(env, {
+        model: config.cf_ai_model || DEFAULT_CF_AI_MODEL,
+        systemPrompt,
+        prompt,
+        maxTokens: 2800,
+        temperature: 0.15,
+      });
+      result = {
+        patch: parseJsonLoose(out.text),
+        engine: `${out.engine}+live_feeds${fallbackNote ? ' (fallback)' : ''}`,
+        sources,
+      };
     }
 
     const applied = await applyAiCatalogPatch(env, result.patch, {
@@ -555,8 +762,10 @@ export async function runAiCatalogSync(env, { mode = 'full', focus = '', trigger
 
 /**
  * Interactive AI Catalog Advisor grounded on the live catalog (models, variants, prices, benchmarks).
+ * Public requests strictly use Cloudflare Workers AI; authenticated Admin sessions may use configured external provider.
  */
-export async function askCatalogAdvisor(env, question, catalog) {
+export async function askCatalogAdvisor(env, question, catalog, { isAdmin = false } = {}) {
+  const config = await loadAdminConfig(env);
   const compact = buildCompactCatalogSummary(catalog.models);
   const prompt = `Eres el Asesor IA integrado de AgentMine Models (https://models.agentmine.org).
 Responde en español claro, directo y práctico basándote ÚNICAMENTE en este catálogo en vivo (actualizado ${catalog.updated_at}):
@@ -570,49 +779,37 @@ Devuelve SOLO un objeto JSON válido (sin bloques markdown) con:
   "recommended_ids": ["id-1", "id-2"]
 }`;
 
+  const systemPrompt = 'Responde SOLO con JSON válido sin markdown.';
   let rawText = '';
   let engine = '';
 
-  if (env?.GEMINI_API_KEY) {
+  if (isAdmin && config.active_provider !== 'workers-ai') {
     try {
-      const model = env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'x-goog-api-key': env.GEMINI_API_KEY,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.2 },
-          }),
-          signal: AbortSignal.timeout(20_000),
-        }
-      );
-      const data = await resp.json();
-      if (resp.ok) {
-        rawText = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n');
-        engine = `gemini:${model}`;
-      }
+      const out = await invokePrivilegedProvider(env, config, {
+        systemPrompt,
+        prompt,
+        useGoogleSearch: false,
+        maxTokens: 600,
+        temperature: 0.2,
+        timeoutMs: 20_000,
+      });
+      rawText = out.text;
+      engine = out.engine;
     } catch {
       // fall through to Workers AI
     }
   }
 
   if (!rawText && env?.AI) {
-    const model = env.CF_AI_MODEL || DEFAULT_CF_AI_MODEL;
-    const resp = await env.AI.run(model, {
-      messages: [
-        { role: 'system', content: 'Responde SOLO con JSON válido sin markdown.' },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: 600,
+    const out = await callWorkersAiProvider(env, {
+      model: isAdmin ? config.cf_ai_model : config.public_chat_model,
+      systemPrompt,
+      prompt,
+      maxTokens: 600,
       temperature: 0.2,
     });
-    rawText = extractWorkersAiPayload(resp);
-    engine = `workers-ai:${model}`;
+    rawText = out.text;
+    engine = out.engine;
   }
 
   if (!rawText) {
@@ -636,8 +833,9 @@ Devuelve SOLO un objeto JSON válido (sin bloques markdown) con:
 /**
  * Full conversational AI curator: answers questions, reads any pasted URLs live,
  * and proposes structured catalog updates ready for 1-click apply.
+ * Public requests strictly use Cloudflare Workers AI; Gemini + Search Grounding is reserved for Admin sessions.
  */
-export async function chatWithCatalogAi(env, { message, history = [], catalog }) {
+export async function chatWithCatalogAi(env, { message, history = [], catalog, isAdmin = false }) {
   const today = new Date().toISOString().slice(0, 10);
   const urls = extractUrlsFromText(message, 2);
   const fetchedPages = urls.length ? await Promise.all(urls.map((u) => fetchUrlForAi(u))) : [];
@@ -727,57 +925,45 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown ni texto fuera del JSO
   }
 }`;
 
+  const config = await loadAdminConfig(env);
+  const systemPrompt = 'Eres un curador IA estricto de modelos de inferencia. Devuelve SOLO JSON válido sin bloques markdown.';
   let rawPayload = '';
   let engine = '';
 
-  if (env?.GEMINI_API_KEY) {
+  // Reserve Gemini + Search Grounding and external paid API providers strictly for authenticated Admin sessions
+  if (isAdmin && config.active_provider !== 'workers-ai') {
     try {
-      const model = env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
-      const body = {
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.15 },
-      };
-      // If user pasted a URL that failed direct fetch, enable Google Search Grounding to read it anyway
-      if (urls.length && !successfulPages.length) {
-        body.tools = [{ google_search: {} }];
-      }
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'x-goog-api-key': env.GEMINI_API_KEY,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(35_000),
-        }
+      const wantSearch = Boolean(
+        config.active_provider === 'gemini' &&
+        config.gemini_grounding_enabled &&
+        urls.length &&
+        !successfulPages.length
       );
-      const data = await resp.json();
-      if (resp.ok) {
-        rawPayload = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n');
-        engine = `gemini:${model}${body.tools ? '+google_search' : ''}`;
-      }
+      const out = await invokePrivilegedProvider(env, config, {
+        systemPrompt,
+        prompt,
+        useGoogleSearch: wantSearch,
+        maxTokens: 2600,
+        temperature: 0.15,
+        timeoutMs: 35_000,
+      });
+      rawPayload = out.text;
+      engine = out.engine;
     } catch {
       // fall through to Workers AI
     }
   }
 
   if (!rawPayload && env?.AI) {
-    const model = env.CF_AI_MODEL || DEFAULT_CF_AI_MODEL;
-    const resp = await env.AI.run(model, {
-      messages: [
-        {
-          role: 'system',
-          content: 'Eres un curador IA estricto de modelos de inferencia. Devuelve SOLO JSON válido sin bloques markdown.',
-        },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: 2600,
+    const out = await callWorkersAiProvider(env, {
+      model: isAdmin ? config.cf_ai_model : config.public_chat_model,
+      systemPrompt,
+      prompt,
+      maxTokens: 2600,
       temperature: 0.15,
     });
-    rawPayload = extractWorkersAiPayload(resp);
-    engine = `workers-ai:${model}`;
+    rawPayload = out.text;
+    engine = out.engine;
   }
 
   if (!rawPayload) {

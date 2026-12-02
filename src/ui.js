@@ -798,6 +798,7 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
         <a class="eco-link" href="/llms.txt" target="_blank" rel="noopener">llms.txt</a>
         <button type="button" class="eco-link ai-cta" id="open-chat-nav">💬 Hablar con la IA</button>
         <button type="button" class="eco-link" id="open-ai-modal-nav">⚙️ Auto-Sync</button>
+        <a class="eco-link" href="/admin">🔐 Admin</a>
       </nav>
     </div>
   </header>
@@ -944,8 +945,8 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
             <input id="sync-focus" class="input" type="text" maxlength="180" placeholder="Ej.: Busca nuevas variantes de MiniMax H3, Kling 4 y Seedance en fal.ai y Reactor" />
           </label>
           <label class="form-label">
-            Clave de Administrador (ADMIN_SECRET del Worker)
-            <input id="sync-key" class="input" type="password" autocomplete="off" placeholder="Ingresa la clave admin para autorizar la actualización" />
+            Clave de Administrador (opcional si ya iniciaste sesión en <a href="/admin" style="color:var(--cyan);text-decoration:underline;">/admin</a>)
+            <input id="sync-key" class="input" type="password" autocomplete="off" placeholder="Opcional con sesión /admin activa — o ingresa ADMIN_SECRET" />
           </label>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <span style="font-size:11.5px;color:var(--muted);">El Cron automático diario corre a las 06:00 UTC sin intervención manual.</span>
@@ -977,13 +978,13 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
       </div>
 
       <details class="chat-admin-bar" id="chat-admin-details">
-        <summary>🔑 Clave Admin (opcional — para aplicar cambios al catálogo en 1 clic)</summary>
+        <summary>🔑 Sesión Admin (opcional — inicia sesión en <a href="/admin" style="color:var(--cyan);text-decoration:underline;">/admin</a> o pega clave)</summary>
         <div style="margin-top:8px;display:flex;gap:6px;">
-          <input id="chat-admin-key" class="input" type="password" autocomplete="off" placeholder="ADMIN_SECRET del Worker" style="flex:1;padding:6px 9px;font-size:12px;" />
+          <input id="chat-admin-key" class="input" type="password" autocomplete="off" placeholder="ADMIN_SECRET (o inicia sesión en /admin)" style="flex:1;padding:6px 9px;font-size:12px;" />
           <button type="button" class="btn" id="save-chat-key-btn" style="padding:6px 10px;">Guardar</button>
         </div>
         <div id="chat-key-status" style="margin-top:4px;font-size:11px;color:var(--muted);">
-          Se guarda solo en esta pestaña (sessionStorage). Sin clave igual puedes analizar URLs y copiar el JSON propuesto.
+          Si ya iniciaste sesión en <a href="/admin" style="color:var(--cyan);text-decoration:underline;">/admin</a>, tu cookie firmada autoriza los cambios automáticamente.
         </div>
       </details>
 
@@ -1430,25 +1431,23 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
       const entry = proposalStore.get(propId);
       if (!entry) return;
       const key = chatAdminKeyEl.value.trim() || document.getElementById('sync-key').value.trim();
-      if (!key) {
-        document.getElementById('chat-admin-details').open = true;
-        chatAdminKeyEl.focus();
-        statusEl.innerHTML = '<span style="color:#fcd34d;">🔑 Ingresa la Clave Admin arriba para aplicar este cambio al catálogo en vivo.</span>';
-        return;
-      }
 
       btnEl.disabled = true;
       statusEl.innerHTML = '<span style="color:var(--cyan);">⏳ Guardando cambios en el catálogo en vivo…</span>';
       try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (key) headers.Authorization = 'Bearer ' + key;
         const res = await fetch('/api/admin/apply-patch', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + key,
-          },
+          credentials: 'same-origin',
+          headers,
           body: JSON.stringify({ patch: entry.patch, sources: entry.sources }),
         });
         const data = await res.json();
+        if (res.status === 401) {
+          document.getElementById('chat-admin-details').open = true;
+          throw new Error('Inicia sesión en /admin o ingresa la clave admin arriba.');
+        }
         if (!res.ok) throw new Error(data.error || 'Error aplicando cambios');
         btnEl.textContent = '✅ Aplicado al catálogo';
         statusEl.innerHTML = '<span style="color:#6ee7b7;">✅ ¡Catálogo actualizado! Nuevos: ' + (data.added || []).length + ' · Actualizados: ' + (data.updated || []).length + '</span>';
@@ -1613,23 +1612,17 @@ export function renderHomeHtml({ catalog, history = [], meta = {} }) {
       const btn = document.getElementById('sync-submit-btn');
       const out = document.getElementById('sync-out');
 
-      if (!key) {
-        out.classList.add('show');
-        out.innerHTML = '<span style="color:#fca5a5;">Ingresa la clave de administrador (ADMIN_SECRET).</span>';
-        return;
-      }
-
       btn.disabled = true;
       out.classList.add('show');
       out.innerHTML = '<span style="color:var(--cyan);">🔎 Investigando proveedores, variantes y benchmarks en vivo con IA… (puede tardar 10–25s)</span>';
 
       try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (key) headers.Authorization = 'Bearer ' + key;
         const res = await fetch('/api/admin/sync', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + key,
-          },
+          credentials: 'same-origin',
+          headers,
           body: JSON.stringify({ mode, focus }),
         });
         const data = await res.json();

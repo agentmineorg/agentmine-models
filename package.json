@@ -5,9 +5,10 @@
   "type": "module",
   "description": "AgentMine Models — Self-Updating AI Inference Provider Directory (Video, Audio/Voice, Avatars, Real-Time World Models, Variants & Benchmarks) on Cloudflare Workers.",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --local --infer-origin-from-routes=false",
     "deploy": "wrangler deploy",
-    "check": "node --check src/catalog.js && node --check src/catalog-store.js && node --check src/ai-updater.js && node --check src/ui.js && node --check src/index.js && node --check scripts/ai-sync.mjs && node -e \"import('./src/index.js').then(async ({default:w})=>{const h=await (await w.fetch(new Request('https://models.agentmine.org/'),{})).text();const m=h.match(/<script>([\\s\\S]*?)<\\/script>/);if(!m)throw new Error('No script');new Function(m[1]);console.log('Inline browser script syntax OK:',m[1].length,'bytes');})\"",
+    "check": "node --check src/catalog.js && node --check src/catalog-store.js && node --check src/admin-auth.js && node --check src/ai-updater.js && node --check src/ui.js && node --check src/admin-ui.js && node --check src/index.js && node --check scripts/ai-sync.mjs && node -e \"import('./src/index.js').then(async ({default:w})=>{for (const path of ['/', '/admin']){const h=await (await w.fetch(new Request('https://models.agentmine.org'+path),{})).text();const m=h.match(/<script>([\\s\\S]*?)<\\/script>/);if(!m)throw new Error('No script in '+path);new Function(m[1]);console.log('Inline browser script syntax OK:',path,m[1].length,'bytes');}})\"",
+    "test": "node --test tests/*.test.mjs",
     "sync:ai": "node scripts/ai-sync.mjs"
   }
 }

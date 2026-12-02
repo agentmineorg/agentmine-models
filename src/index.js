@@ -1,15 +1,31 @@
 import {
+  authenticateAdminRequest,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  createSessionToken,
+  deleteEncryptedApiKey,
+  getMaskedApiKeysStatus,
+  loadAdminConfig,
+  saveAdminConfig,
+  saveEncryptedApiKey,
+} from './admin-auth.js';
+import { renderAdminHtml } from './admin-ui.js';
+import {
   applyChatProposalPatch,
   askCatalogAdvisor,
   chatWithCatalogAi,
   runAiCatalogSync,
 } from './ai-updater.js';
 import {
+  approveAdminModel,
   checkRateLimit,
+  deleteAdminModel,
   getBestElo,
   loadLiveCatalog,
   loadSyncHistory,
   resolveModelAlias,
+  restoreSeedModel,
+  upsertAdminModel,
   verifySecretToken,
 } from './catalog-store.js';
 import { renderHomeHtml } from './ui.js';
@@ -22,6 +38,13 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Admin-Key',
 };
 
+const ADMIN_SECURITY_HEADERS = {
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
+
 function json(data, status = 200, cacheSeconds = 120) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -31,6 +54,42 @@ function json(data, status = 200, cacheSeconds = 120) {
       ...CORS_HEADERS,
     },
   });
+}
+
+function adminJson(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...ADMIN_SECURITY_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function requireAdminAuthResponse(auth) {
+  if (!auth.configured) {
+    return adminJson(
+      {
+        error:
+          'ADMIN_SECRET no está configurado en el Worker. Configúralo con `wrangler secret put ADMIN_SECRET` o en Cloudflare Workers → Settings → Variables & Secrets.',
+        code: 'admin_not_configured',
+      },
+      503
+    );
+  }
+  if (!auth.authenticated) {
+    return adminJson(
+      {
+        error: auth.csrf_rejected
+          ? 'Origen de solicitud no autorizado.'
+          : 'No autorizado. Inicia sesión en /admin o envía una clave admin válida.',
+        code: 'unauthorized',
+      },
+      401
+    );
+  }
+  return null;
 }
 
 function buildLlmsTxt(baseUrl, catalog) {
@@ -117,29 +176,33 @@ curl "${baseUrl}/api/changelog"
 `;
 }
 
-function extractAdminToken(request) {
-  const auth = request.headers.get('Authorization') || '';
-  if (auth.toLowerCase().startsWith('bearer ')) {
-    return auth.slice(7).trim();
-  }
-  return (request.headers.get('X-Admin-Key') || '').trim();
-}
-
 export default {
   async fetch(request, env, ctx) {
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-    }
-
     const url = new URL(request.url);
     const { pathname } = url;
     const baseUrl = `${url.protocol}//${url.host}`;
 
+    if (request.method === 'OPTIONS') {
+      if (pathname.startsWith('/api/admin/')) {
+        return new Response(null, { status: 204, headers: ADMIN_SECURITY_HEADERS });
+      }
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    // =========================================================================
+    // Public Health & Catalog Read APIs
+    // =========================================================================
+
     if (pathname === '/api/health' && request.method === 'GET') {
-      const catalog = await loadLiveCatalog(env);
+      const [catalog, config] = await Promise.all([
+        loadLiveCatalog(env),
+        loadAdminConfig(env),
+      ]);
       const aiEngines = [];
-      if (env?.GEMINI_API_KEY) aiEngines.push(`gemini:${env.GEMINI_MODEL || 'gemini-3.5-flash'}+google_search`);
-      if (env?.AI) aiEngines.push(`workers-ai:${env.CF_AI_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast'}`);
+      if (env?.AI) aiEngines.push(`workers-ai:${config.public_chat_model || '@cf/meta/llama-3.3-70b-instruct-fp8-fast'}`);
+      if (config.active_provider && config.active_provider !== 'workers-ai') {
+        aiEngines.push(`${config.active_provider}:${config.active_model} (admin/cron)`);
+      }
 
       return json(
         {
@@ -152,7 +215,11 @@ export default {
           count: catalog.models.length,
           kv_connected: Boolean(env?.CATALOG_KV),
           ai_engines: aiEngines,
+          public_chat_enabled: Boolean(config.public_chat_enabled),
+          public_chat_provider: 'workers-ai',
           admin_sync_enabled: Boolean(env?.ADMIN_SECRET),
+          admin_panel: '/admin',
+          cron_enabled: Boolean(config.cron_enabled),
           cron_schedule: CRON_SCHEDULE,
         },
         200,
@@ -262,6 +329,11 @@ export default {
       );
     }
 
+    // =========================================================================
+    // Public AI Advisor & Chat (Cloudflare Workers AI + IP Rate Limit)
+    // Authenticated Admin sessions may use configured external provider/grounding
+    // =========================================================================
+
     if (pathname === '/api/ask' && request.method === 'POST') {
       let body;
       try {
@@ -278,15 +350,29 @@ export default {
         return json({ error: 'La pregunta no puede superar 400 caracteres.' }, 400, 0);
       }
 
+      const [adminAuth, config] = await Promise.all([
+        authenticateAdminRequest(request, env),
+        loadAdminConfig(env),
+      ]);
+
+      if (!config.public_chat_enabled && !adminAuth.authenticated) {
+        return json({ error: 'El Asesor IA público está pausado temporalmente por el administrador.' }, 503, 0);
+      }
+
       const ip = request.headers.get('CF-Connecting-IP') || 'anon';
-      const rl = await checkRateLimit(env, `ask:${ip}`, 25);
+      const maxPerHour = config.public_chat_rate_limit_per_hour || 25;
+      const rl = adminAuth.authenticated
+        ? { allowed: true, remaining: maxPerHour }
+        : await checkRateLimit(env, `ask:${ip}`, maxPerHour);
       if (!rl.allowed) {
         return json({ error: 'Límite horario alcanzado para el Asesor IA. Intenta más tarde.' }, 429, 0);
       }
 
       try {
         const catalog = await loadLiveCatalog(env);
-        const answer = await askCatalogAdvisor(env, question, catalog);
+        const answer = await askCatalogAdvisor(env, question, catalog, {
+          isAdmin: adminAuth.authenticated,
+        });
         return json({ ok: true, ...answer, remaining_hourly: rl.remaining }, 200, 0);
       } catch (err) {
         console.error(JSON.stringify({ event: 'ask_advisor_error', error: String(err?.message || err) }));
@@ -310,8 +396,20 @@ export default {
         return json({ error: 'El mensaje no puede superar 900 caracteres.' }, 400, 0);
       }
 
+      const [adminAuth, config] = await Promise.all([
+        authenticateAdminRequest(request, env),
+        loadAdminConfig(env),
+      ]);
+
+      if (!config.public_chat_enabled && !adminAuth.authenticated) {
+        return json({ error: 'El chat IA público está pausado temporalmente por el administrador.' }, 503, 0);
+      }
+
       const ip = request.headers.get('CF-Connecting-IP') || 'anon';
-      const rl = await checkRateLimit(env, `chat:${ip}`, 25);
+      const maxPerHour = config.public_chat_rate_limit_per_hour || 25;
+      const rl = adminAuth.authenticated
+        ? { allowed: true, remaining: maxPerHour }
+        : await checkRateLimit(env, `chat:${ip}`, maxPerHour);
       if (!rl.allowed) {
         return json({ error: 'Límite horario alcanzado para el chat IA. Intenta más tarde.' }, 429, 0);
       }
@@ -322,6 +420,7 @@ export default {
           message,
           history: Array.isArray(body?.history) ? body.history : [],
           catalog,
+          isAdmin: adminAuth.authenticated,
         });
         return json({ ok: true, ...result, remaining_hourly: rl.remaining }, 200, 0);
       } catch (err) {
@@ -330,34 +429,313 @@ export default {
       }
     }
 
-    if (pathname === '/api/admin/apply-patch' && request.method === 'POST') {
+    // =========================================================================
+    // Admin Auth Endpoints (Option A: Signed HttpOnly; Secure; SameSite=Strict Cookie)
+    // =========================================================================
+
+    if (pathname === '/api/admin/session' && request.method === 'GET') {
+      const auth = await authenticateAdminRequest(request, env);
+      return adminJson({
+        configured: auth.configured,
+        authenticated: auth.authenticated,
+        auth_method: auth.method,
+        expires_at: auth.expires_at,
+        setup_instructions: auth.configured
+          ? null
+          : 'Ejecuta `wrangler secret put ADMIN_SECRET` o agrégalo en Cloudflare Workers → Settings → Variables and Secrets.',
+      });
+    }
+
+    if (pathname === '/api/admin/login' && request.method === 'POST') {
       if (!env?.ADMIN_SECRET) {
-        return json(
+        return adminJson(
           {
-            error:
-              'ADMIN_SECRET no está configurado en el Worker. Agrégalo en Cloudflare Workers → Settings → Variables & Secrets para aplicar cambios desde el chat (también puedes copiar el JSON propuesto).',
+            error: 'ADMIN_SECRET no está configurado en el Worker. Agrégalo con `wrangler secret put ADMIN_SECRET`.',
+            code: 'admin_not_configured',
           },
-          503,
-          0
+          503
         );
       }
 
-      const provided = extractAdminToken(request);
-      const valid = await verifySecretToken(provided, env.ADMIN_SECRET);
-      if (!valid) {
-        return json({ error: 'No autorizado. Clave de administrador inválida.' }, 401, 0);
+      const ip = request.headers.get('CF-Connecting-IP') || 'anon';
+      const rl = await checkRateLimit(env, `admin_login:${ip}`, 12);
+      if (!rl.allowed) {
+        return adminJson(
+          { error: 'Demasiados intentos de inicio de sesión. Intenta nuevamente en una hora.' },
+          429
+        );
       }
 
       let body;
       try {
         body = await request.json();
       } catch {
-        return json({ error: 'JSON inválido' }, 400, 0);
+        return adminJson({ error: 'JSON inválido' }, 400);
+      }
+
+      const password = String(body?.password || '').trim();
+      const valid = await verifySecretToken(password, env.ADMIN_SECRET);
+      if (!valid) {
+        return adminJson({ error: 'Clave de administrador incorrecta.' }, 401);
+      }
+
+      const { token, expiresAt } = await createSessionToken(env.ADMIN_SECRET);
+      return adminJson(
+        {
+          ok: true,
+          authenticated: true,
+          expires_at: expiresAt,
+        },
+        200,
+        {
+          'Set-Cookie': buildSessionCookieHeader(token),
+        }
+      );
+    }
+
+    if (pathname === '/api/admin/logout' && request.method === 'POST') {
+      return adminJson(
+        { ok: true, authenticated: false },
+        200,
+        {
+          'Set-Cookie': buildClearSessionCookieHeader(),
+        }
+      );
+    }
+
+    // =========================================================================
+    // Authenticated Admin Panel APIs
+    // =========================================================================
+
+    if (pathname === '/api/admin/overview' && request.method === 'GET') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      const [config, keys, catalog, history] = await Promise.all([
+        loadAdminConfig(env),
+        getMaskedApiKeysStatus(env),
+        loadLiveCatalog(env, { includeUnpublished: true }),
+        loadSyncHistory(env),
+      ]);
+
+      const verifiedCount = catalog.models.filter((m) => m.review_status !== 'pending').length;
+      const pendingCount = catalog.models.filter((m) => m.review_status === 'pending').length;
+      const hiddenCount = catalog.models.filter((m) => m.published === false).length;
+
+      return adminJson({
+        ok: true,
+        config,
+        keys,
+        catalog_stats: {
+          total: catalog.models.length,
+          verified: verifiedCount,
+          pending: pendingCount,
+          hidden: hiddenCount,
+          deleted_seed_count: (catalog.deleted_seed_ids || []).length,
+          updated_at: catalog.updated_at,
+          last_sync_at: catalog.last_sync_at,
+          last_sync_engine: catalog.last_sync_engine,
+          last_sync_summary: catalog.last_sync_summary,
+        },
+        models: catalog.models,
+        deleted_seed_ids: catalog.deleted_seed_ids || [],
+        history,
+        runtime: {
+          kv_connected: Boolean(env?.CATALOG_KV),
+          workers_ai_bound: Boolean(env?.AI),
+          cron_schedule: CRON_SCHEDULE,
+        },
+      });
+    }
+
+    if (pathname === '/api/admin/config' && request.method === 'PUT') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return adminJson({ error: 'JSON inválido' }, 400);
+      }
+
+      try {
+        const config = await saveAdminConfig(env, body);
+        return adminJson({ ok: true, config });
+      } catch (err) {
+        return adminJson({ error: String(err?.message || err) }, 400);
+      }
+    }
+
+    if (pathname === '/api/admin/keys' && request.method === 'POST') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return adminJson({ error: 'JSON inválido' }, 400);
+      }
+
+      try {
+        const keyName = String(body?.key_name || '').trim().toUpperCase();
+        const value = String(body?.value || '');
+        const status = await saveEncryptedApiKey(env, keyName, value);
+        return adminJson({ ok: true, key_name: keyName, status });
+      } catch (err) {
+        return adminJson({ error: String(err?.message || err) }, 400);
+      }
+    }
+
+    const keyDeleteMatch = pathname.match(/^\/api\/admin\/keys\/([A-Z0-9_]+)$/);
+    if (keyDeleteMatch && request.method === 'DELETE') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      try {
+        const keyName = decodeURIComponent(keyDeleteMatch[1]);
+        const status = await deleteEncryptedApiKey(env, keyName);
+        return adminJson({ ok: true, key_name: keyName, status });
+      } catch (err) {
+        return adminJson({ error: String(err?.message || err) }, 400);
+      }
+    }
+
+    if (pathname === '/api/admin/logs' && request.method === 'GET') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      const history = await loadSyncHistory(env);
+      return adminJson({ ok: true, history });
+    }
+
+    if (pathname === '/api/admin/models' && request.method === 'GET') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      const catalog = await loadLiveCatalog(env, { includeUnpublished: true });
+      return adminJson({
+        ok: true,
+        updated_at: catalog.updated_at,
+        count: catalog.models.length,
+        models: catalog.models,
+        deleted_seed_ids: catalog.deleted_seed_ids || [],
+      });
+    }
+
+    if (pathname === '/api/admin/models' && request.method === 'POST') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return adminJson({ error: 'JSON inválido' }, 400);
+      }
+
+      try {
+        const res = await upsertAdminModel(env, body, { isNew: true });
+        return adminJson({ ok: true, ...res }, 201);
+      } catch (err) {
+        return adminJson({ error: String(err?.message || err) }, 400);
+      }
+    }
+
+    if (pathname === '/api/admin/models/restore-seed' && request.method === 'POST') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return adminJson({ error: 'JSON inválido' }, 400);
+      }
+
+      try {
+        const res = await restoreSeedModel(env, String(body?.id || '').trim());
+        return adminJson({ ok: true, ...res });
+      } catch (err) {
+        return adminJson({ error: String(err?.message || err) }, 400);
+      }
+    }
+
+    const approveModelMatch = pathname.match(/^\/api\/admin\/models\/([^/]+)\/approve$/);
+    if (approveModelMatch && request.method === 'POST') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      try {
+        const modelId = decodeURIComponent(approveModelMatch[1]);
+        const res = await approveAdminModel(env, modelId);
+        return adminJson({ ok: true, ...res });
+      } catch (err) {
+        return adminJson({ error: String(err?.message || err) }, 404);
+      }
+    }
+
+    const adminModelMatch = pathname.match(/^\/api\/admin\/models\/([^/]+)$/);
+    if (adminModelMatch && request.method === 'PUT') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return adminJson({ error: 'JSON inválido' }, 400);
+      }
+
+      try {
+        const modelId = decodeURIComponent(adminModelMatch[1]);
+        const res = await upsertAdminModel(env, body, { isNew: false, existingId: modelId });
+        return adminJson({ ok: true, ...res });
+      } catch (err) {
+        return adminJson({ error: String(err?.message || err) }, 400);
+      }
+    }
+
+    if (adminModelMatch && request.method === 'DELETE') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      try {
+        const modelId = decodeURIComponent(adminModelMatch[1]);
+        const res = await deleteAdminModel(env, modelId);
+        return adminJson({ ok: true, ...res });
+      } catch (err) {
+        return adminJson({ error: String(err?.message || err) }, 404);
+      }
+    }
+
+    if (pathname === '/api/admin/apply-patch' && request.method === 'POST') {
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return adminJson({ error: 'JSON inválido' }, 400);
       }
 
       const patch = body?.patch;
       if (!patch || typeof patch !== 'object') {
-        return json({ error: 'Falta el objeto patch a aplicar.' }, 400, 0);
+        return adminJson({ error: 'Falta el objeto patch a aplicar.' }, 400);
       }
 
       try {
@@ -366,30 +744,17 @@ export default {
           sources: Array.isArray(body?.sources) ? body.sources : [],
           trigger: 'chat_url_apply',
         });
-        return json(result, 200, 0);
+        return adminJson(result, 200);
       } catch (err) {
         console.error(JSON.stringify({ event: 'apply_patch_error', error: String(err?.message || err) }));
-        return json({ error: `No se pudo aplicar el cambio: ${String(err?.message || err)}` }, 502, 0);
+        return adminJson({ error: `No se pudo aplicar el cambio: ${String(err?.message || err)}` }, 502);
       }
     }
 
     if (pathname === '/api/admin/sync' && request.method === 'POST') {
-      if (!env?.ADMIN_SECRET) {
-        return json(
-          {
-            error:
-              'ADMIN_SECRET no está configurado en el Worker. Configúralo con wrangler secret put ADMIN_SECRET (el Cron diario automático ya está activo).',
-          },
-          503,
-          0
-        );
-      }
-
-      const provided = extractAdminToken(request);
-      const valid = await verifySecretToken(provided, env.ADMIN_SECRET);
-      if (!valid) {
-        return json({ error: 'No autorizado. Clave de administrador inválida.' }, 401, 0);
-      }
+      const auth = await authenticateAdminRequest(request, env);
+      const denied = requireAdminAuthResponse(auth);
+      if (denied) return denied;
 
       let body = {};
       try {
@@ -404,14 +769,51 @@ export default {
       try {
         const result = await runAiCatalogSync(env, { mode, focus, trigger: 'admin_api' });
         if (result.skipped) {
-          return json({ ok: false, ...result }, 409, 0);
+          return adminJson({ ok: false, ...result }, 409);
         }
-        return json(result, 200, 0);
+        return adminJson(result, 200);
       } catch (err) {
         console.error(JSON.stringify({ event: 'admin_sync_error', error: String(err?.message || err) }));
-        return json({ error: `Falló la sincronización IA: ${String(err?.message || err)}` }, 502, 0);
+        return adminJson({ error: `Falló la sincronización IA: ${String(err?.message || err)}` }, 502);
       }
     }
+
+    // =========================================================================
+    // Admin HTML UI (/admin)
+    // =========================================================================
+
+    if ((pathname === '/admin' || pathname === '/admin/') && request.method === 'GET') {
+      const [auth, catalog] = await Promise.all([
+        authenticateAdminRequest(request, env),
+        loadLiveCatalog(env),
+      ]);
+
+      return new Response(
+        renderAdminHtml({
+          initialSession: {
+            configured: auth.configured,
+            authenticated: auth.authenticated,
+            expires_at: auth.expires_at,
+          },
+          runtimeInfo: {
+            kv_connected: Boolean(env?.CATALOG_KV),
+            workers_ai_bound: Boolean(env?.AI),
+            cron_schedule: CRON_SCHEDULE,
+            catalog_count: catalog.models.length,
+          },
+        }),
+        {
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            ...ADMIN_SECURITY_HEADERS,
+          },
+        }
+      );
+    }
+
+    // =========================================================================
+    // Public Discovery & Homepage Routes
+    // =========================================================================
 
     if (pathname === '/llms.txt' && request.method === 'GET') {
       const catalog = await loadLiveCatalog(env);
@@ -436,13 +838,14 @@ export default {
     }
 
     if ((pathname === '/' || pathname === '/index.html') && request.method === 'GET') {
-      const [catalog, history] = await Promise.all([
+      const [catalog, history, config] = await Promise.all([
         loadLiveCatalog(env),
         loadSyncHistory(env),
+        loadAdminConfig(env),
       ]);
       const aiEngines = [];
-      if (env?.GEMINI_API_KEY) aiEngines.push('Gemini Search Grounding');
       if (env?.AI) aiEngines.push('Cloudflare Workers AI');
+      if (config.active_provider === 'gemini') aiEngines.push('Gemini Search Grounding (Admin/Cron)');
 
       return new Response(
         renderHomeHtml({
@@ -469,10 +872,17 @@ export default {
   async scheduled(controller, env, ctx) {
     console.log(JSON.stringify({ event: 'cron_triggered', cron: controller.cron, scheduledTime: controller.scheduledTime }));
     ctx.waitUntil(
-      runAiCatalogSync(env, {
-        mode: 'full',
-        trigger: `cron:${controller.cron || CRON_SCHEDULE}`,
-      }).catch((err) => {
+      (async () => {
+        const config = await loadAdminConfig(env);
+        if (!config.cron_enabled) {
+          console.log(JSON.stringify({ event: 'cron_skipped_disabled_by_admin' }));
+          return;
+        }
+        await runAiCatalogSync(env, {
+          mode: config.cron_mode || 'full',
+          trigger: `cron:${controller.cron || CRON_SCHEDULE}`,
+        });
+      })().catch((err) => {
         console.error(JSON.stringify({ event: 'cron_sync_failed', error: String(err?.message || err) }));
       })
     );

@@ -179,7 +179,16 @@ export function sanitizeModelEntry(raw, existing = null, today = new Date().toIS
       : existing?.tags || [],
     sources,
     updated_at: clipStr(raw.updated_at || today, 24),
-    managed_by: raw.managed_by === 'seed' ? 'seed' : 'ai-sync',
+    managed_by: ['seed', 'admin', 'ai-sync'].includes(raw.managed_by)
+      ? raw.managed_by
+      : (existing?.managed_by || 'ai-sync'),
+    review_status: ['verified', 'pending'].includes(raw.review_status)
+      ? raw.review_status
+      : (existing?.review_status || (raw.managed_by === 'seed' || raw.managed_by === 'admin' ? 'verified' : 'pending')),
+    published: typeof raw.published === 'boolean'
+      ? raw.published
+      : (existing?.published !== undefined ? Boolean(existing.published) : true),
+    approved_at: clipStr(raw.approved_at ?? existing?.approved_at ?? '', 32) || null,
   };
 }
 
@@ -199,8 +208,18 @@ export function getBestElo(model) {
 /**
  * Loads the live catalog from KV merged safely with MODELS_CATALOG seed.
  */
-export async function loadLiveCatalog(env) {
-  const seedMap = new Map(MODELS_CATALOG.map((m) => [m.id, m]));
+export async function loadLiveCatalog(env, { includeUnpublished = false } = {}) {
+  const seedMap = new Map(
+    MODELS_CATALOG.map((m) => [
+      m.id,
+      {
+        review_status: 'verified',
+        published: true,
+        approved_at: null,
+        ...m,
+      },
+    ])
+  );
   let stored = null;
 
   if (env?.CATALOG_KV) {
@@ -211,26 +230,38 @@ export async function loadLiveCatalog(env) {
     }
   }
 
-  if (!stored || !Array.isArray(stored.models) || !stored.models.length) {
+  const deletedIds = new Set(Array.isArray(stored?.deleted_ids) ? stored.deleted_ids : []);
+
+  if (!stored || !Array.isArray(stored.models) || (!stored.models.length && !deletedIds.size)) {
+    const models = Array.from(seedMap.values());
     return {
       updated_at: CATALOG_UPDATED_AT,
       last_sync_at: stored?.last_sync_at || null,
       last_sync_engine: stored?.last_sync_engine || null,
       last_sync_summary: stored?.last_sync_summary || null,
       source: 'seed',
-      models: MODELS_CATALOG,
+      deleted_seed_ids: [],
+      models,
     };
   }
 
-  // Merge: keep all seed entries (upgraded if KV has newer ai-sync data) + all AI-discovered entries
+  // Merge: keep non-deleted seed entries (upgraded if KV has newer ai-sync/admin data) + all KV entries
   const mergedMap = new Map();
-  for (const seedModel of MODELS_CATALOG) {
-    mergedMap.set(seedModel.id, seedModel);
+  for (const [seedId, seedModel] of seedMap.entries()) {
+    if (!deletedIds.has(seedId)) {
+      mergedMap.set(seedId, seedModel);
+    }
   }
   for (const kvModel of stored.models) {
-    if (!kvModel?.id) continue;
+    if (!kvModel?.id || deletedIds.has(kvModel.id)) continue;
     const seedBase = seedMap.get(kvModel.id) || null;
-    if (seedBase && kvModel.managed_by === 'seed' && (seedBase.updated_at || '') >= (kvModel.updated_at || '')) {
+    if (
+      seedBase &&
+      kvModel.managed_by === 'seed' &&
+      kvModel.published !== false &&
+      kvModel.review_status !== 'pending' &&
+      (seedBase.updated_at || '') >= (kvModel.updated_at || '')
+    ) {
       mergedMap.set(kvModel.id, seedBase);
     } else {
       const clean = sanitizeModelEntry(kvModel, seedBase, kvModel.updated_at || CATALOG_UPDATED_AT);
@@ -238,13 +269,17 @@ export async function loadLiveCatalog(env) {
     }
   }
 
+  const allModels = Array.from(mergedMap.values());
+  const models = includeUnpublished ? allModels : allModels.filter((m) => m.published !== false);
+
   return {
     updated_at: stored.updated_at || CATALOG_UPDATED_AT,
     last_sync_at: stored.last_sync_at || null,
     last_sync_engine: stored.last_sync_engine || null,
     last_sync_summary: stored.last_sync_summary || null,
     source: 'kv+seed',
-    models: Array.from(mergedMap.values()),
+    deleted_seed_ids: Array.from(deletedIds).filter((id) => seedMap.has(id)),
+    models,
   };
 }
 
@@ -259,11 +294,23 @@ export async function loadSyncHistory(env) {
   }
 }
 
+async function persistLiveRecord(env, liveRecord, historyEntry = null) {
+  if (!env?.CATALOG_KV) return;
+  const ops = [env.CATALOG_KV.put(KV_LIVE_KEY, JSON.stringify(liveRecord))];
+  if (historyEntry) {
+    const prevHistory = await loadSyncHistory(env);
+    const nextHistory = [historyEntry, ...prevHistory].slice(0, 30);
+    ops.push(env.CATALOG_KV.put(KV_HISTORY_KEY, JSON.stringify(nextHistory)));
+  }
+  await Promise.all(ops);
+}
+
 export async function applyAiCatalogPatch(env, patch, meta) {
   const today = new Date().toISOString().slice(0, 10);
   const nowIso = new Date().toISOString();
-  const current = await loadLiveCatalog(env);
+  const current = await loadLiveCatalog(env, { includeUnpublished: true });
   const map = new Map(current.models.map((m) => [m.id, { ...m }]));
+  const deletedSet = new Set(current.deleted_seed_ids || []);
 
   const added = [];
   const updated = [];
@@ -274,11 +321,19 @@ export async function applyAiCatalogPatch(env, patch, meta) {
       const targetId = resolveModelAlias(candidate.id);
       const existing = map.get(targetId) || null;
       const clean = sanitizeModelEntry(
-        { ...candidate, id: targetId || candidate.id, managed_by: 'ai-sync', updated_at: today },
+        {
+          ...candidate,
+          id: targetId || candidate.id,
+          managed_by: 'ai-sync',
+          review_status: existing?.review_status === 'verified' && meta.trigger === 'chat_url_apply' ? 'verified' : 'pending',
+          published: existing?.published !== undefined ? existing.published : true,
+          updated_at: today,
+        },
         existing,
         today
       );
       if (!clean) continue;
+      deletedSet.delete(clean.id);
       if (existing) {
         updated.push(clean.id);
       } else {
@@ -324,6 +379,7 @@ export async function applyAiCatalogPatch(env, patch, meta) {
     last_sync_at: nowIso,
     last_sync_engine: meta.engine,
     last_sync_summary: summary,
+    deleted_ids: Array.from(deletedSet),
     models: nextModels,
   };
 
@@ -341,14 +397,7 @@ export async function applyAiCatalogPatch(env, patch, meta) {
     sources: (meta.sources || []).slice(0, 10),
   };
 
-  if (env?.CATALOG_KV) {
-    const prevHistory = await loadSyncHistory(env);
-    const nextHistory = [historyEntry, ...prevHistory].slice(0, 25);
-    await Promise.all([
-      env.CATALOG_KV.put(KV_LIVE_KEY, JSON.stringify(liveRecord)),
-      env.CATALOG_KV.put(KV_HISTORY_KEY, JSON.stringify(nextHistory)),
-    ]);
-  }
+  await persistLiveRecord(env, liveRecord, historyEntry);
 
   return {
     liveRecord,
@@ -356,8 +405,224 @@ export async function applyAiCatalogPatch(env, patch, meta) {
   };
 }
 
+export async function upsertAdminModel(env, rawModel, { isNew = false, existingId = null } = {}) {
+  if (!env?.CATALOG_KV) {
+    throw new Error('CATALOG_KV no está conectado.');
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const current = await loadLiveCatalog(env, { includeUnpublished: true });
+  const map = new Map(current.models.map((m) => [m.id, { ...m }]));
+  const deletedSet = new Set(current.deleted_seed_ids || []);
+
+  const lookupId = existingId ? resolveModelAlias(existingId) : resolveModelAlias(rawModel?.id);
+  const existing = map.get(lookupId) || null;
+  if (isNew && existing) {
+    throw new Error(`Ya existe un modelo con el ID "${existing.id}".`);
+  }
+  if (!isNew && existingId && !existing) {
+    throw new Error(`Modelo no encontrado: "${existingId}".`);
+  }
+
+  const clean = sanitizeModelEntry(
+    {
+      ...rawModel,
+      id: existingId || rawModel?.id,
+      managed_by: 'admin',
+      review_status: rawModel?.review_status === 'pending' ? 'pending' : 'verified',
+      published: rawModel?.published !== undefined ? Boolean(rawModel.published) : (existing?.published ?? true),
+      approved_at: rawModel?.review_status === 'pending' ? null : nowIso,
+      updated_at: today,
+    },
+    existing,
+    today
+  );
+
+  if (!clean) {
+    throw new Error('Datos de modelo inválidos. Verifica ID, nombre y proveedor.');
+  }
+
+  deletedSet.delete(clean.id);
+  map.set(clean.id, clean);
+  const nextModels = Array.from(map.values());
+
+  const liveRecord = {
+    updated_at: today,
+    last_sync_at: current.last_sync_at,
+    last_sync_engine: current.last_sync_engine,
+    last_sync_summary: current.last_sync_summary,
+    deleted_ids: Array.from(deletedSet),
+    models: nextModels,
+  };
+
+  const historyEntry = {
+    id: crypto.randomUUID(),
+    at: nowIso,
+    trigger: 'admin_panel',
+    mode: existing ? 'edit_model' : 'create_model',
+    focus: clean.id,
+    engine: 'admin-manual',
+    added: existing ? [] : [clean.id],
+    updated: existing ? [clean.id] : [],
+    total_models: nextModels.length,
+    summary: existing ? `Admin editó "${clean.name}" (${clean.id}).` : `Admin creó "${clean.name}" (${clean.id}).`,
+    sources: [],
+  };
+
+  await persistLiveRecord(env, liveRecord, historyEntry);
+  return { model: clean, total: nextModels.length };
+}
+
+export async function approveAdminModel(env, modelId) {
+  if (!env?.CATALOG_KV) {
+    throw new Error('CATALOG_KV no está conectado.');
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const current = await loadLiveCatalog(env, { includeUnpublished: true });
+  const map = new Map(current.models.map((m) => [m.id, { ...m }]));
+  const targetId = resolveModelAlias(modelId);
+  const existing = map.get(targetId) || map.get(modelId);
+  if (!existing) {
+    throw new Error(`Modelo no encontrado: "${modelId}".`);
+  }
+
+  const approved = {
+    ...existing,
+    review_status: 'verified',
+    published: true,
+    approved_at: nowIso,
+    updated_at: today,
+  };
+  map.set(approved.id, approved);
+  const nextModels = Array.from(map.values());
+
+  const liveRecord = {
+    updated_at: today,
+    last_sync_at: current.last_sync_at,
+    last_sync_engine: current.last_sync_engine,
+    last_sync_summary: current.last_sync_summary,
+    deleted_ids: current.deleted_seed_ids || [],
+    models: nextModels,
+  };
+
+  const historyEntry = {
+    id: crypto.randomUUID(),
+    at: nowIso,
+    trigger: 'admin_panel',
+    mode: 'approve_model',
+    focus: approved.id,
+    engine: 'admin-manual',
+    added: [],
+    updated: [approved.id],
+    total_models: nextModels.length,
+    summary: `Admin aprobó y publicó "${approved.name}" (${approved.id}).`,
+    sources: [],
+  };
+
+  await persistLiveRecord(env, liveRecord, historyEntry);
+  return { model: approved, total: nextModels.length };
+}
+
+export async function deleteAdminModel(env, modelId) {
+  if (!env?.CATALOG_KV) {
+    throw new Error('CATALOG_KV no está conectado.');
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const current = await loadLiveCatalog(env, { includeUnpublished: true });
+  const map = new Map(current.models.map((m) => [m.id, { ...m }]));
+  const targetId = resolveModelAlias(modelId);
+  const existing = map.get(targetId) || map.get(modelId);
+  if (!existing) {
+    throw new Error(`Modelo no encontrado: "${modelId}".`);
+  }
+
+  map.delete(existing.id);
+  const seedIds = new Set(MODELS_CATALOG.map((m) => m.id));
+  const deletedSet = new Set(current.deleted_seed_ids || []);
+  if (seedIds.has(existing.id)) {
+    deletedSet.add(existing.id);
+  }
+
+  const nextModels = Array.from(map.values());
+  const liveRecord = {
+    updated_at: today,
+    last_sync_at: current.last_sync_at,
+    last_sync_engine: current.last_sync_engine,
+    last_sync_summary: current.last_sync_summary,
+    deleted_ids: Array.from(deletedSet),
+    models: nextModels,
+  };
+
+  const historyEntry = {
+    id: crypto.randomUUID(),
+    at: nowIso,
+    trigger: 'admin_panel',
+    mode: 'delete_model',
+    focus: existing.id,
+    engine: 'admin-manual',
+    added: [],
+    updated: [],
+    total_models: nextModels.length,
+    summary: `Admin eliminó "${existing.name}" (${existing.id}) del catálogo.`,
+    sources: [],
+  };
+
+  await persistLiveRecord(env, liveRecord, historyEntry);
+  return { deleted_id: existing.id, total: nextModels.length };
+}
+
+export async function restoreSeedModel(env, modelId) {
+  if (!env?.CATALOG_KV) {
+    throw new Error('CATALOG_KV no está conectado.');
+  }
+  const seedModel = MODELS_CATALOG.find((m) => m.id === modelId);
+  if (!seedModel) {
+    throw new Error(`No existe un modelo base con ID "${modelId}".`);
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  const current = await loadLiveCatalog(env, { includeUnpublished: true });
+  const deletedSet = new Set(current.deleted_seed_ids || []);
+  deletedSet.delete(seedModel.id);
+
+  const map = new Map(current.models.map((m) => [m.id, { ...m }]));
+  const restored = {
+    review_status: 'verified',
+    published: true,
+    approved_at: null,
+    ...seedModel,
+  };
+  map.set(restored.id, restored);
+  const nextModels = Array.from(map.values());
+
+  const liveRecord = {
+    updated_at: today,
+    last_sync_at: current.last_sync_at,
+    last_sync_engine: current.last_sync_engine,
+    last_sync_summary: current.last_sync_summary,
+    deleted_ids: Array.from(deletedSet),
+    models: nextModels,
+  };
+
+  await persistLiveRecord(env, liveRecord, null);
+  return { model: restored, total: nextModels.length };
+}
+
+export function timingSafeBytesEqual(a, b) {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  if (typeof crypto?.subtle?.timingSafeEqual === 'function') {
+    return crypto.subtle.timingSafeEqual(a, b);
+  }
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
 /**
- * Constant-time string verification via SHA-256 digest + crypto.subtle.timingSafeEqual
+ * Constant-time string verification via SHA-256 digest + timingSafeBytesEqual
  */
 export async function verifySecretToken(provided, expected) {
   if (!provided || !expected || typeof provided !== 'string' || typeof expected !== 'string') {
@@ -368,7 +633,7 @@ export async function verifySecretToken(provided, expected) {
     crypto.subtle.digest('SHA-256', encoder.encode(provided)),
     crypto.subtle.digest('SHA-256', encoder.encode(expected)),
   ]);
-  return crypto.subtle.timingSafeEqual(new Uint8Array(hashA), new Uint8Array(hashB));
+  return timingSafeBytesEqual(new Uint8Array(hashA), new Uint8Array(hashB));
 }
 
 /**
