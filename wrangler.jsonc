@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agentmine-models",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "CATALOG_KV",
+      "id": "9682d30921ca4fe686a2b05f68c4696f"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "triggers": {
+    "crons": [
+      "0 6 * * *"
+    ]
+  },
+  "routes": [
+    {
+      "pattern": "models.agentmine.org",
+      "custom_domain": true
+    }
+  ]
+}
